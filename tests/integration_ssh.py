@@ -20,6 +20,42 @@ def free_tcp_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _restrict_private_key_permissions(path: Path) -> None:
+    if os.name != "nt":
+        os.chmod(path, 0o600)
+        return
+    script = (
+        "$ErrorActionPreference='Stop'; "
+        "$keyPath=[Environment]::GetEnvironmentVariable('VPS_TEST_KEY_PATH'); "
+        "$user=[System.Security.Principal.WindowsIdentity]::GetCurrent().User; "
+        "$acl=New-Object System.Security.AccessControl.FileSecurity; "
+        "$acl.SetOwner($user); "
+        "$acl.SetAccessRuleProtection($true,$false); "
+        "$rule=New-Object System.Security.AccessControl.FileSystemAccessRule("
+        "$user,[System.Security.AccessControl.FileSystemRights]::FullControl,"
+        "[System.Security.AccessControl.AccessControlType]::Allow); "
+        "$acl.AddAccessRule($rule); "
+        "[System.IO.File]::SetAccessControl($keyPath,$acl)"
+    )
+    env = os.environ.copy()
+    env["VPS_TEST_KEY_PATH"] = str(path)
+    subprocess.run(
+        [
+            "powershell.exe",
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            script,
+        ],
+        check=True,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=0x08000000,
+    )
+
+
 class _HttpHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         body = b"tunnel integration check ok\n"
@@ -69,21 +105,7 @@ class LocalSshServer:
         self.known_hosts_path = self.directory / "known_hosts"
         self.config_path = self.directory / "ssh_config"
         self.private_key_path.write_bytes(self.client_key.export_private_key("openssh"))
-        username = os.environ.get("USERNAME", "")
-        if os.name == "nt" and username:
-            subprocess.run(
-                [
-                    "icacls",
-                    str(self.private_key_path),
-                    "/inheritance:r",
-                    "/grant:r",
-                    f"{username}:R",
-                ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=0x08000000,
-            )
+        _restrict_private_key_permissions(self.private_key_path)
         public_line = self.host_key.export_public_key("openssh").decode("ascii").strip()
         self.known_hosts_path.write_text(
             f"[127.0.0.1]:{self.port} {public_line}\n", encoding="ascii"
